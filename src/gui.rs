@@ -298,7 +298,7 @@ fn handle_worker_cmd(cmd: WorkerCmd, evt_tx: &mpsc::Sender<WorkerEvent>, known_r
                 "POST",
                 "/api/account/save-token",
                 Some(&json!({"account_token": token, "auto_pause_on_stop": auto_pause})),
-                12000,
+                15000,
             ) {
                 Ok(res) if res["response"]["code"].as_i64() == Some(0) => {
                     toast("凭证验证通过，已完成绑定与同步");

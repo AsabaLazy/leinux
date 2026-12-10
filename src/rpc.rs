@@ -5,7 +5,8 @@ use crate::net::{
 };
 use crate::profiles::cached_profile_p_token;
 use crate::types::{
-    AccountConfig, AccountSnapshot, ActiveAccState, ValueExt, APP_ID, BUSI_TYPE, WEBAPI_BASE,
+    AccountConfig, AccountSnapshot, ActiveAccState, ValueExt, APP_ID, BUSI_TYPE,
+    MOBILE_REQ_CHANNEL, WEBAPI_BASE, WEB_APP_ID, WEB_REQ_CHANNEL,
 };
 use serde_json::{json, Map, Value};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -160,10 +161,13 @@ impl WsClient {
     pub fn call(&mut self, payload: &Value) -> Result<Value, String> {
         write_ws_frame(&mut self.sock, 0x1, &payload.to_string().into_bytes())?;
         let expected_id = payload.get("id");
+        let mut msg_buf: Vec<u8> = Vec::new();
+        let mut in_frag = false;
 
         loop {
             let mut hdr = [0u8; 2];
             self.reader.read_exact(&mut hdr).map_err(|e| e.to_string())?;
+            let fin = (hdr[0] & 0x80) != 0;
             let opcode = hdr[0] & 0x0f;
             let masked = (hdr[1] & 0x80) != 0;
             let mut r_len = (hdr[1] & 0x7f) as usize;
@@ -193,7 +197,26 @@ impl WsClient {
                     let _ = write_ws_frame(&mut self.sock, 0xA, &data);
                 }
                 0xA => continue,
+                0x0 if in_frag => {
+                    msg_buf.extend_from_slice(&data);
+                    if !fin {
+                        continue;
+                    }
+                    in_frag = false;
+                    let val: Value = serde_json::from_slice(&msg_buf).map_err(|e| e.to_string())?;
+                    msg_buf.clear();
+                    if expected_id.is_some_and(|id| val.get("id") != Some(id)) {
+                        continue;
+                    }
+                    return Ok(val);
+                }
                 _ => {
+                    if !fin {
+                        msg_buf.clear();
+                        msg_buf.extend_from_slice(&data);
+                        in_frag = true;
+                        continue;
+                    }
                     let val: Value = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
                     if expected_id.is_some_and(|id| val.get("id") != Some(id)) {
                         continue;
@@ -289,29 +312,58 @@ fn webapi_post(endpoint: &str, account_token: &str) -> Result<Value, String> {
     curl_json("POST", &url, &headers, Some(&body), 6)
 }
 
-pub fn exchange_ptoken_for_web_token(p_token: &str) -> Option<(String, String)> {
-    let p_token = p_token.trim();
-    if p_token.is_empty() {
-        return None;
-    }
-    let headers = [
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExchangedWebToken {
+    pub account_token: String,
+    pub user_id: String,
+    pub app_id: String,
+    pub req_channel: String,
+}
+
+fn channel_candidates(preferred_app_id: &str, preferred_req_channel: &str) -> Vec<(String, String)> {
+    let mut out = Vec::with_capacity(3);
+    let mut push_unique = |aid: &str, ch: &str| {
+        let aid = aid.trim();
+        let ch = ch.trim();
+        if !aid.is_empty() && !ch.is_empty() && !out.iter().any(|(a, c)| a == aid && c == ch) {
+            out.push((aid.to_string(), ch.to_string()));
+        }
+    };
+    push_unique(preferred_app_id, preferred_req_channel);
+    push_unique(WEB_APP_ID, WEB_REQ_CHANNEL);
+    push_unique(APP_ID, MOBILE_REQ_CHANNEL);
+    out
+}
+
+fn exchange_via_passport_sign(
+    p_token: &str,
+    app_id: &str,
+    req_channel: &str,
+) -> Result<ExchangedWebToken, String> {
+    let mut headers = vec![
         ("Content-Type", "application/json"),
         ("token", p_token),
-        ("appId", APP_ID),
-        ("version", "600"),
-        ("reqChannel", "2"),
-        ("platform", "2"),
+        ("appId", app_id),
+        ("reqChannel", req_channel),
         ("busiType", BUSI_TYPE),
     ];
+    if req_channel == MOBILE_REQ_CHANNEL {
+        headers.push(("version", "600"));
+        headers.push(("platform", "2"));
+    }
+
     let d1 = curl_json(
         "POST",
         "https://opapi.xxghh.biz/u-mobile/getSpeedWebTokenSign",
         &headers,
         Some("{}"),
-        5,
-    )
-    .ok()?;
-    let ret_obj = d1["retData"].as_object()?;
+        6,
+    )?;
+    let Some(ret_obj) = d1["retData"].as_object() else {
+        let code = d1["retCode"].as_str().unwrap_or("");
+        let msg = d1["retMsg"].as_str().unwrap_or("missing retData");
+        return Err(format!("getSpeedWebTokenSign(ch={req_channel}) failed: {code} {msg}"));
+    };
     let uid = ret_obj.get("user_id").and_then(Value::as_str_lossy).unwrap_or_default();
 
     let clean_body: Map<String, Value> = ret_obj
@@ -325,24 +377,140 @@ pub fn exchange_ptoken_for_web_token(p_token: &str) -> Option<(String, String)> 
         "https://webapi.xxghh.biz/passport/web/token",
         &[("Content-Type", "application/json")],
         Some(&Value::Object(clean_body).to_string()),
-        5,
-    )
-    .ok()?;
-    let acct_tok = d2["data"]["account_token"].as_str()?.trim().to_string();
-    (!acct_tok.is_empty()).then_some((acct_tok, uid))
+        6,
+    )?;
+    let acct_tok = d2["data"]["account_token"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            let code = d2["code"].as_i64().unwrap_or(-1);
+            let msg = d2["msg"].as_str().unwrap_or("missing account_token");
+            format!("passport/web/token(ch={req_channel}) failed: {code} {msg}")
+        })?;
+    Ok(ExchangedWebToken {
+        account_token: acct_tok.to_string(),
+        user_id: uid,
+        app_id: app_id.to_string(),
+        req_channel: req_channel.to_string(),
+    })
+}
+
+fn exchange_via_one_login_jwt(
+    p_token: &str,
+    app_id: &str,
+    req_channel: &str,
+) -> Result<ExchangedWebToken, String> {
+    let headers = [
+        ("Content-Type", "application/json"),
+        ("token", p_token),
+        ("appId", app_id),
+        ("reqChannel", req_channel),
+        ("busiType", BUSI_TYPE),
+    ];
+    let d1 = curl_json(
+        "POST",
+        "https://opapi.xxghh.biz/u-mobile/nn/findOneLoginToken",
+        &headers,
+        Some("{}"),
+        6,
+    )?;
+    let Some(ret_obj) = d1["retData"].as_object() else {
+        let code = d1["retCode"].as_str().unwrap_or("");
+        let msg = d1["retMsg"].as_str().unwrap_or("missing retData");
+        return Err(format!("findOneLoginToken(ch={req_channel}) failed: {code} {msg}"));
+    };
+    let jwt = ret_obj
+        .get("jwtToken")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("findOneLoginToken(ch={req_channel}) missing jwtToken"))?;
+    let uid = ret_obj
+        .get("userId")
+        .or_else(|| ret_obj.get("user_id"))
+        .and_then(Value::as_str_lossy)
+        .unwrap_or_default();
+
+    let body = json!({
+        "token_channel": "nn",
+        "token": jwt,
+        "lang": "zh_CN",
+        "region_code": 1,
+        "src_channel": "nnMobile",
+    })
+    .to_string();
+    let d2 = curl_json(
+        "POST",
+        &format!("{WEBAPI_BASE}/api/user/login/token"),
+        &[("Content-Type", "application/json")],
+        Some(&body),
+        6,
+    )?;
+    let acct_tok = d2["data"]["account_token"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            let code = d2["code"].as_i64().unwrap_or(-1);
+            let msg = d2["msg"].as_str().unwrap_or("missing account_token");
+            format!("api/user/login/token(ch={req_channel}) failed: {code} {msg}")
+        })?;
+    Ok(ExchangedWebToken {
+        account_token: acct_tok.to_string(),
+        user_id: uid,
+        app_id: app_id.to_string(),
+        req_channel: req_channel.to_string(),
+    })
+}
+
+pub fn exchange_ptoken_for_web_token(
+    p_token: &str,
+    preferred_app_id: &str,
+    preferred_req_channel: &str,
+) -> Option<ExchangedWebToken> {
+    let p_token = p_token.trim();
+    if p_token.is_empty() {
+        return None;
+    }
+    let mut last_err = String::new();
+    for (app_id, req_channel) in channel_candidates(preferred_app_id, preferred_req_channel) {
+        match exchange_via_passport_sign(p_token, &app_id, &req_channel) {
+            Ok(ex) => return Some(ex),
+            Err(e) => last_err = e,
+        }
+        if req_channel == WEB_REQ_CHANNEL {
+            match exchange_via_one_login_jwt(p_token, &app_id, &req_channel) {
+                Ok(ex) => return Some(ex),
+                Err(e) => last_err = e,
+            }
+        }
+    }
+    if !last_err.is_empty() {
+        eprintln!("leinux: web token exchange failed: {last_err}");
+    }
+    None
 }
 
 pub fn refresh_web_token(cfg: &mut AccountConfig, p_token: &str) -> Option<String> {
-    let (new_tok, uid) = exchange_ptoken_for_web_token(p_token)?;
-    cfg.account_token = new_tok.clone();
+    let ex = exchange_ptoken_for_web_token(p_token, &cfg.app_id, &cfg.req_channel)?;
+    cfg.account_token = ex.account_token.clone();
     cfg.p_token = p_token.trim().to_string();
-    if !uid.is_empty() {
-        cfg.user_id = uid;
+    if !ex.user_id.is_empty() {
+        cfg.user_id = ex.user_id;
     }
-    Some(new_tok)
+    cfg.app_id = ex.app_id;
+    cfg.req_channel = ex.req_channel;
+    Some(ex.account_token)
 }
 
-pub fn ensure_router_bound(p_token: &str, user_id: &str, force: bool) -> bool {
+pub fn ensure_router_bound(
+    p_token: &str,
+    user_id: &str,
+    app_id: &str,
+    req_channel: &str,
+    force: bool,
+) -> bool {
     let p_token = p_token.trim();
     if p_token.is_empty() {
         return false;
@@ -352,42 +520,59 @@ pub fn ensure_router_bound(p_token: &str, user_id: &str, force: bool) -> bool {
     if !force && same_user && !ini.rtoken.is_empty() && !ini.rtoken.starts_with('<') {
         return true;
     }
-    let uid = if !user_id.trim().is_empty() {
-        user_id.trim().to_string()
+    let (uid, resolved_app_id, resolved_channel) = if !user_id.trim().is_empty() {
+        (user_id.trim().to_string(), app_id.trim().to_string(), req_channel.trim().to_string())
     } else if !ini.user_id.is_empty() {
-        ini.user_id
-    } else if let Some((_, u)) = exchange_ptoken_for_web_token(p_token) {
-        u
+        (ini.user_id, app_id.trim().to_string(), req_channel.trim().to_string())
+    } else if let Some(ex) = exchange_ptoken_for_web_token(p_token, app_id, req_channel) {
+        (ex.user_id, ex.app_id, ex.req_channel)
     } else {
         return false;
     };
-    let req = json!({
-        "cmd": "newBindRouter",
-        "tag": "leinux-auto-bind",
-        "sn": read_device_mac(),
-        "data": {
-            "captcha": "",
-            "appId": APP_ID,
-            "reqChannel": "2",
-            "pToken": p_token,
-            "checkUrl": "https://opapi1.xxghh.biz/speed",
-            "userId": uid,
-            "bindCode": "",
+
+    let sn = read_device_mac();
+    for (aid, ch) in channel_candidates(&resolved_app_id, &resolved_channel) {
+        let req = json!({
+            "cmd": "newBindRouter",
+            "tag": "leinux-auto-bind",
+            "sn": sn,
+            "data": {
+                "captcha": "",
+                "appId": aid,
+                "reqChannel": ch,
+                "pToken": p_token,
+                "checkUrl": "https://opapi1.xxghh.biz/speed",
+                "userId": uid,
+                "bindCode": "",
+            }
+        });
+        match ws_rpc_call("127.0.0.1", 5588, "/ws", &req, 6000) {
+            Ok(res) if res["code"].as_i64() == Some(0) => return true,
+            Ok(res) => eprintln!(
+                "leinux: newBindRouter(ch={ch}) rejected: code={} err={}",
+                res["code"],
+                res["err"].as_str().unwrap_or("")
+            ),
+            Err(e) => eprintln!("leinux: newBindRouter(ch={ch}) ws error: {e}"),
         }
-    });
-    ws_rpc_call("127.0.0.1", 5588, "/ws", &req, 6000)
-        .is_ok_and(|res| res["code"].as_i64() == Some(0))
+    }
+    false
 }
 
 pub fn webapi_post_with_auto_renew(endpoint: &str) -> Result<Value, String> {
     let mut cfg = load_account_config();
     let p_tok = resolve_p_token(&cfg);
 
-    if !p_tok.is_empty() {
-        let _ = ensure_router_bound(&p_tok, &cfg.user_id, false);
+    let mut exchange_failed = false;
+    if cfg.account_token.trim().is_empty() && !p_tok.is_empty() {
+        if refresh_web_token(&mut cfg, &p_tok).is_some() {
+            save_account_config(&cfg);
+        } else {
+            exchange_failed = true;
+        }
     }
-    if cfg.account_token.trim().is_empty() && !p_tok.is_empty() && refresh_web_token(&mut cfg, &p_tok).is_some() {
-        save_account_config(&cfg);
+    if !p_tok.is_empty() && !exchange_failed {
+        let _ = ensure_router_bound(&p_tok, &cfg.user_id, &cfg.app_id, &cfg.req_channel, false);
     }
 
     let acct_tok = cfg.account_token.trim().to_string();
@@ -474,17 +659,38 @@ pub fn fetch_account_snapshot() -> AccountSnapshot {
                 detected_gateway_dns,
             }
         }
-        _ => AccountSnapshot {
-            configured: true,
-            valid: false,
-            token_hint,
-            paused: true,
-            sub_text: "Token 已过期".to_string(),
-            auto_pause_on_stop: cfg.auto_pause_on_stop,
-            custom_dns: cfg.custom_dns,
-            detected_gateway_dns,
-            ..Default::default()
-        },
+        Ok(res) => {
+            eprintln!(
+                "leinux: /api/user/info rejected: code={} msg={}",
+                res["code"],
+                res["msg"].as_str().unwrap_or("")
+            );
+            AccountSnapshot {
+                configured: true,
+                valid: false,
+                token_hint,
+                paused: true,
+                sub_text: "Token 已过期".to_string(),
+                auto_pause_on_stop: cfg.auto_pause_on_stop,
+                custom_dns: cfg.custom_dns,
+                detected_gateway_dns,
+                ..Default::default()
+            }
+        }
+        Err(e) => {
+            eprintln!("leinux: /api/user/info failed: {e}");
+            AccountSnapshot {
+                configured: true,
+                valid: false,
+                token_hint,
+                paused: true,
+                sub_text: "Token 已过期".to_string(),
+                auto_pause_on_stop: cfg.auto_pause_on_stop,
+                custom_dns: cfg.custom_dns,
+                detected_gateway_dns,
+                ..Default::default()
+            }
+        }
     }
 }
 
@@ -522,4 +728,43 @@ pub fn pause_account_time() -> Value {
             webapi_post_with_auto_renew("/api/user/pause")
         })
         .unwrap_or_else(|e| json!({"code": -1, "msg": e}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_channel_candidates_order_and_dedup() {
+        assert_eq!(
+            channel_candidates("", ""),
+            vec![
+                (WEB_APP_ID.to_string(), WEB_REQ_CHANNEL.to_string()),
+                (APP_ID.to_string(), MOBILE_REQ_CHANNEL.to_string()),
+            ]
+        );
+        assert_eq!(
+            channel_candidates(APP_ID, MOBILE_REQ_CHANNEL),
+            vec![
+                (APP_ID.to_string(), MOBILE_REQ_CHANNEL.to_string()),
+                (WEB_APP_ID.to_string(), WEB_REQ_CHANNEL.to_string()),
+            ]
+        );
+        assert_eq!(
+            channel_candidates(WEB_APP_ID, WEB_REQ_CHANNEL),
+            vec![
+                (WEB_APP_ID.to_string(), WEB_REQ_CHANNEL.to_string()),
+                (APP_ID.to_string(), MOBILE_REQ_CHANNEL.to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_account_config_legacy_deserialize() {
+        let legacy = r#"{"account_token":"abc","p_token":"220bee8af3a6452b94133051140e8da2","user_id":"123"}"#;
+        let cfg: AccountConfig = serde_json::from_str(legacy).expect("deserialize legacy AccountConfig");
+        assert_eq!(cfg.app_id, "");
+        assert_eq!(cfg.req_channel, "");
+        assert!(cfg.auto_pause_on_stop);
+    }
 }

@@ -401,16 +401,22 @@ pub fn run_browser_login_popup() -> Result<String, String> {
         };
         seq += 1;
 
-        if let Ok(resp) = ws.call(&poll_req) {
-            if let Some(ptok) = extract_auth_token_from_cookies(&resp) {
-                ws.set_timeout(500);
-                let close_req = match browser.engine {
-                    BrowserEngine::Chromium => json!({ "id": seq, "method": "Browser.close" }),
-                    BrowserEngine::Firefox => json!({ "id": seq, "method": "browser.close", "params": {} }),
-                };
-                let _ = ws.call(&close_req);
-                return Ok(ptok);
+        match ws.call(&poll_req) {
+            Ok(resp) => {
+                if let Some(ptok) = extract_auth_token_from_cookies(&resp) {
+                    ws.set_timeout(500);
+                    let close_req = match browser.engine {
+                        BrowserEngine::Chromium => json!({ "id": seq, "method": "Browser.close" }),
+                        BrowserEngine::Firefox => json!({ "id": seq, "method": "browser.close", "params": {} }),
+                    };
+                    let _ = ws.call(&close_req);
+                    return Ok(ptok);
+                }
             }
+            Err(e) if e.contains("closed") || e.contains("Broken pipe") || e.contains("unexpected end of file") => {
+                return Err("已关闭登录窗口".to_string());
+            }
+            Err(_) => {}
         }
         thread::sleep(Duration::from_millis(350));
     }

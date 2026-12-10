@@ -132,9 +132,13 @@ fn cmd_login() -> Result<(), String> {
     ensure_services();
     println!("正在打开雷神登录小窗口，请在窗口中完成手机号或密码登录...");
     let ptok = login::run_browser_login_popup()?;
-    let res = http_request("POST", "/api/account/save-token", Some(&json!({"account_token": ptok})), 12000)?;
+    let res = http_request("POST", "/api/account/save-token", Some(&json!({"account_token": ptok})), 15000)?;
     if res["ok"].as_bool() != Some(true) {
         return Err(format!("保存凭证失败: {res}"));
+    }
+    if res["response"]["code"].as_i64() != Some(0) {
+        let msg = res["response"]["msg"].as_str().unwrap_or("官网校验未通过，请查看服务日志");
+        return Err(format!("已保存凭证，但官网换票/校验失败: {msg}"));
     }
     println!("登录成功！已自动完成本机硬件绑定与官网凭证同步。");
     cmd_status()

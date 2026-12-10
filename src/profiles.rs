@@ -498,6 +498,17 @@ pub fn fetch_cloud_seed(rounds: usize) -> Option<(StoredProfile, GeoPool)> {
         .collect();
     let first_tcp = hk_uris.first().cloned().unwrap_or_default();
 
+    let user_app_id = if !acct_cfg.app_id.trim().is_empty() {
+        acct_cfg.app_id.trim()
+    } else {
+        APP_ID
+    };
+    let user_req_channel = if !acct_cfg.req_channel.trim().is_empty() {
+        acct_cfg.req_channel.trim()
+    } else {
+        "2"
+    };
+
     let seed_conf = json!({
         "game": {
             "area": "hk",
@@ -529,9 +540,9 @@ pub fn fetch_cloud_seed(rounds: usize) -> Option<(StoredProfile, GeoPool)> {
             "tcp": [first_tcp],
         },
         "user": {
-            "app_id": APP_ID,
+            "app_id": user_app_id,
             "id": uid,
-            "reqChannel": "2",
+            "reqChannel": user_req_channel,
             "speed_sign": FALLBACK_SIGN,
             "token": utok,
             "version": "600",
@@ -724,7 +735,13 @@ fn probe_and_rank_nodes(all_nodes: Vec<Value>, candidate_uris: &BTreeSet<String>
     Some(ranked)
 }
 
-pub fn prepare_live_conf(mut conf_obj: Value, p_token: &str, user_id: &str) -> Value {
+pub fn prepare_live_conf(
+    mut conf_obj: Value,
+    p_token: &str,
+    user_id: &str,
+    app_id: &str,
+    req_channel: &str,
+) -> Value {
     let area = conf_obj["game"]["area"].as_str().unwrap_or("").trim().to_lowercase();
     if let Some(user_obj) = conf_obj.get_mut("user").and_then(Value::as_object_mut) {
         if !p_token.trim().is_empty() {
@@ -732,6 +749,12 @@ pub fn prepare_live_conf(mut conf_obj: Value, p_token: &str, user_id: &str) -> V
         }
         if !user_id.trim().is_empty() {
             user_obj.insert("id".to_string(), json!(user_id.trim()));
+        }
+        if !app_id.trim().is_empty() {
+            user_obj.insert("app_id".to_string(), json!(app_id.trim()));
+        }
+        if !req_channel.trim().is_empty() {
+            user_obj.insert("reqChannel".to_string(), json!(req_channel.trim()));
         }
     }
 

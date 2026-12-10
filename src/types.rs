@@ -5,6 +5,9 @@ pub const LEIGOD_DIR: &str = "/opt/leigod";
 pub const WEBAPI_BASE: &str = "https://webapi.leigod.com";
 pub const FALLBACK_SIGN: &str = "6aedef9ce4b01aa456e120f2";
 pub const APP_ID: &str = "nnMobile_d0k3duup";
+pub const MOBILE_REQ_CHANNEL: &str = "2";
+pub const WEB_APP_ID: &str = "nnMobileWeb_fGHi6iYv";
+pub const WEB_REQ_CHANNEL: &str = "4";
 pub const BUSI_TYPE: &str = "nn_aksjfdasoifnkls";
 
 pub const CONTINENT_ORDER: [&str; 8] = [
@@ -88,6 +91,10 @@ pub struct AccountConfig {
     pub p_token: String,
     #[serde(default)]
     pub user_id: String,
+    #[serde(default)]
+    pub app_id: String,
+    #[serde(default)]
+    pub req_channel: String,
     #[serde(default = "default_true")]
     pub auto_pause_on_stop: bool,
     #[serde(default)]
@@ -102,6 +109,8 @@ impl Default for AccountConfig {
             account_token: String::new(),
             p_token: String::new(),
             user_id: String::new(),
+            app_id: String::new(),
+            req_channel: String::new(),
             auto_pause_on_stop: true,
             custom_dns: String::new(),
             last_area: String::new(),

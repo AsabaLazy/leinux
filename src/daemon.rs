@@ -110,7 +110,7 @@ fn execute_start_for_conf(catalog: i64, sub_catalog: i64, raw_conf: &Value) -> R
     let acct_cfg = load_account_config();
     let p_tok = resolve_p_token(&acct_cfg);
     if !p_tok.is_empty() {
-        let _ = ensure_router_bound(&p_tok, &acct_cfg.user_id, false);
+        let _ = ensure_router_bound(&p_tok, &acct_cfg.user_id, &acct_cfg.app_id, &acct_cfg.req_channel, false);
     }
 
     let ini = read_ini_values();
@@ -124,7 +124,7 @@ fn execute_start_for_conf(catalog: i64, sub_catalog: i64, raw_conf: &Value) -> R
         updated_cfg.last_area = area;
         save_account_config(&updated_cfg);
     }
-    let live_conf = prepare_live_conf(sanitized, &p_tok, uid);
+    let live_conf = prepare_live_conf(sanitized, &p_tok, uid, &acct_cfg.app_id, &acct_cfg.req_channel);
 
     install_mangle_guard();
     let resp = core_rpc(
@@ -249,7 +249,7 @@ fn handle_device_repair() -> (u16, Value) {
     let cfg = load_account_config();
     let p_tok = resolve_p_token(&cfg);
     if !p_tok.is_empty() {
-        let _ = ensure_router_bound(&p_tok, &cfg.user_id, true);
+        let _ = ensure_router_bound(&p_tok, &cfg.user_id, &cfg.app_id, &cfg.req_channel, true);
     }
     let ini = read_ini_values();
     match core_rpc("AUTOREPAIRBOUND", json!({"rToken": ini.rtoken, "userId": ini.user_id}), 5000) {
@@ -286,8 +286,14 @@ fn handle_save_token(req_json: &Value) -> Value {
         need_web_check = true;
         if is_valid_ptoken(&tok) {
             cfg.p_token = tok.clone();
-            if refresh_web_token(&mut cfg, &tok).is_some() && !cfg.user_id.is_empty() {
-                let _ = ensure_router_bound(&tok, &cfg.user_id, false);
+            cfg.app_id.clear();
+            cfg.req_channel.clear();
+            if refresh_web_token(&mut cfg, &tok).is_some() {
+                if !cfg.user_id.is_empty() {
+                    let _ = ensure_router_bound(&tok, &cfg.user_id, &cfg.app_id, &cfg.req_channel, false);
+                }
+            } else {
+                cfg.account_token.clear();
             }
         } else {
             cfg.account_token = tok;
