@@ -1,12 +1,14 @@
 use crate::net::{
-    attach_pid_to_game_cgroup, check_firewall_periodic, check_plugin_service,
-    count_game_cgroup_procs, flush_dns_cache, has_active_tun, install_mangle_guard, is_scoped_mode,
+    active_scope_mode, attach_pid_to_game_cgroup, check_firewall_periodic, check_plugin_service,
+    count_game_cgroup_procs, ensure_tun_mtu, flush_dns_cache, has_active_tun, install_mangle_guard,
+    is_apps_scoped_active, is_cli_scoped_active, is_scoped_mode, list_running_user_apps,
     list_tun_interfaces, probe_udp_6066, read_iface_bytes, read_ini_values,
-    resolve_local_dns_list, run_cleanup_net, set_scoped_mode, set_stop_enforced,
-    unregister_scoped_root_pid,
+    resolve_local_dns_list, run_cleanup_net, set_apps_scoped_mode, set_scoped_mode,
+    set_stop_enforced, sync_game_cgroup_procs, unregister_scoped_root_pid,
 };
 use crate::profiles::{
-    invalidate_profile_cache, prepare_live_conf, refresh_cloud_profiles, sanitize_acc_conf,
+    clear_active_node_state, current_active_node_endpoint, invalidate_profile_cache,
+    mark_current_node_excluded, prepare_live_conf, refresh_cloud_profiles, sanitize_acc_conf,
     scan_profiles,
 };
 use crate::rpc::{
@@ -14,7 +16,7 @@ use crate::rpc::{
     pause_account_time, query_active_acc_state, refresh_web_token, resolve_p_token,
     save_account_config, webapi_post_with_auto_renew,
 };
-use crate::types::{DaemonSnapshot, ProfileSummary};
+use crate::types::{normalize_target_apps, DaemonSnapshot, ProfileSummary};
 use crate::{load_host_port, CORE_SERVICE};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -46,8 +48,10 @@ fn send_json<T: Serialize>(mut stream: TcpStream, status: u16, val: &T) {
         "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    let _ = stream.write_all(header.as_bytes());
-    let _ = stream.write_all(&body);
+    let mut response = Vec::with_capacity(header.len() + body.len());
+    response.extend_from_slice(header.as_bytes());
+    response.extend_from_slice(&body);
+    let _ = stream.write_all(&response);
 }
 
 fn parse_query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
@@ -70,7 +74,7 @@ fn build_daemon_snapshot(known_rev: u64, include_account: bool) -> DaemonSnapsho
     let ini = read_ini_values();
     let (stored_profiles, rev) = scan_profiles();
     let acc = query_active_acc_state(&ini.rtoken);
-    let last_area = load_account_config().last_area;
+    let acct_cfg = load_account_config();
 
     let profiles = (known_rev != rev || known_rev == 0)
         .then(|| stored_profiles.into_iter().map(|p| p.summary).collect::<Vec<ProfileSummary>>());
@@ -86,8 +90,16 @@ fn build_daemon_snapshot(known_rev: u64, include_account: bool) -> DaemonSnapsho
         version: ini.version,
         is_accelerating: acc.is_accelerating,
         scoped_procs: if is_scoped_mode() { count_game_cgroup_procs(None) } else { 0 },
+        scope_apps_only: acct_cfg.scope_apps_only,
+        target_apps: acct_cfg.target_apps,
+        active_scope_mode: active_scope_mode().to_string(),
         active_area: acc.active_area,
-        last_area,
+        active_node: if acc.is_accelerating {
+            current_active_node_endpoint()
+        } else {
+            String::new()
+        },
+        last_area: acct_cfg.last_area,
         net_delay: acc.net_delay,
         loss_rate: acc.loss_rate,
         profiles_rev: rev,
@@ -139,6 +151,7 @@ fn execute_start_for_conf(catalog: i64, sub_catalog: i64, raw_conf: &Value) -> R
     )?;
     if resp["code"].as_i64() == Some(0) {
         wait_for_tun_ready();
+        ensure_tun_mtu();
     }
     install_mangle_guard();
     flush_dns_cache();
@@ -168,7 +181,9 @@ fn handle_acc_start(req_json: &Value) -> (u16, Value) {
         );
     };
 
+    let acct_cfg = load_account_config();
     let cgroup_pid = req_json["cgroup_pid"].as_u64().and_then(|n| u32::try_from(n).ok());
+    let mut started_apps_scope = false;
     if let Some(pid) = cgroup_pid {
         if let Err(msg) = attach_pid_to_game_cgroup(pid) {
             return (500, json!({"ok": false, "msg": msg}));
@@ -182,17 +197,56 @@ fn handle_acc_start(req_json: &Value) -> (u16, Value) {
                 let _ = count_game_cgroup_procs(None);
             }
         });
-    } else if count_game_cgroup_procs(None) == 0 {
-        set_scoped_mode(false);
+    } else {
+        let use_apps_scope = req_json
+            .get("scope_apps_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(acct_cfg.scope_apps_only);
+        let targets: Vec<String> = req_json
+            .get("target_apps")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                let raw: Vec<String> = arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect();
+                normalize_target_apps(&raw)
+            })
+            .unwrap_or_else(|| normalize_target_apps(&acct_cfg.target_apps));
+        if use_apps_scope {
+            if targets.is_empty() {
+                return (
+                    400,
+                    json!({
+                        "ok": false,
+                        "msg": "指定程序模式下请先至少选择一个加速程序"
+                    }),
+                );
+            }
+            let _ = set_apps_scoped_mode(true, &targets);
+            started_apps_scope = true;
+        } else if is_apps_scoped_active() {
+            let _ = set_apps_scoped_mode(false, &[]);
+        } else if !is_cli_scoped_active() && count_game_cgroup_procs(None) == 0 {
+            set_scoped_mode(false);
+        }
     }
 
     if req_json["recover"].as_bool().unwrap_or(true) {
         let _ = webapi_post_with_auto_renew("/api/user/recover");
     }
 
-    if cgroup_pid.is_some() && has_active_tun() {
+    if has_active_tun() {
         let cur = query_active_acc_state(&read_ini_values().rtoken);
-        if cur.is_accelerating && cur.active_area.eq_ignore_ascii_case(&prof.summary.area) {
+        if !cur.active_area.is_empty() && !cur.active_area.eq_ignore_ascii_case(&prof.summary.area) {
+            clear_active_node_state();
+        }
+        if cgroup_pid.is_some()
+            && cur.is_accelerating
+            && cur.active_area.eq_ignore_ascii_case(&prof.summary.area)
+        {
+            ensure_tun_mtu();
             install_mangle_guard();
             return (
                 200,
@@ -201,34 +255,119 @@ fn handle_acc_start(req_json: &Value) -> (u16, Value) {
                     "code": 0,
                     "area": prof.summary.area,
                     "name": prof.summary.name,
+                    "node": current_active_node_endpoint(),
                 }),
             );
         }
     }
 
     match execute_start_for_conf(prof.summary.catalog, prof.summary.sub_catalog, &prof.conf) {
-        Ok(resp) if resp["code"].as_i64() == Some(0) => (
-            200,
-            json!({
-                "ok": true,
-                "code": 0,
-                "area": prof.summary.area,
-                "name": prof.summary.name,
-            }),
-        ),
+        Ok(resp) if resp["code"].as_i64() == Some(0) => {
+            if started_apps_scope {
+                let _ = sync_game_cgroup_procs();
+            }
+            (
+                200,
+                json!({
+                    "ok": true,
+                    "code": 0,
+                    "area": prof.summary.area,
+                    "name": prof.summary.name,
+                    "node": current_active_node_endpoint(),
+                }),
+            )
+        }
         Ok(resp) => {
-            if cgroup_pid.is_some() && count_game_cgroup_procs(cgroup_pid) == 0 {
+            if cgroup_pid.is_some() && count_game_cgroup_procs(cgroup_pid) == 0 && !is_apps_scoped_active() {
                 set_scoped_mode(false);
+            } else if started_apps_scope && !has_active_tun() {
+                let _ = set_apps_scoped_mode(false, &[]);
             }
             (502, json!({"ok": false, "code": resp["code"], "msg": "启动加速失败", "rpc": resp}))
         }
         Err(e) => {
-            if cgroup_pid.is_some() && count_game_cgroup_procs(cgroup_pid) == 0 {
+            if cgroup_pid.is_some() && count_game_cgroup_procs(cgroup_pid) == 0 && !is_apps_scoped_active() {
                 set_scoped_mode(false);
+            } else if started_apps_scope && !has_active_tun() {
+                let _ = set_apps_scoped_mode(false, &[]);
             }
             (502, json!({"ok": false, "code": -1, "msg": e}))
         }
     }
+}
+
+fn handle_switch_node() -> (u16, Value) {
+    let cur = query_active_acc_state(&read_ini_values().rtoken);
+    if !cur.is_accelerating || cur.active_area.is_empty() {
+        return (400, json!({"ok": false, "msg": "当前未处于加速状态，请先启动加速"}));
+    }
+    let (profiles, _) = scan_profiles();
+    let Some(prof) = profiles
+        .iter()
+        .find(|p| p.summary.area.eq_ignore_ascii_case(&cur.active_area))
+    else {
+        return (400, json!({"ok": false, "msg": format!("未找到区服 '{}' 的节点配置", cur.active_area)}));
+    };
+
+    mark_current_node_excluded(&prof.summary.area);
+    match execute_start_for_conf(prof.summary.catalog, prof.summary.sub_catalog, &prof.conf) {
+        Ok(resp) if resp["code"].as_i64() == Some(0) => {
+            if is_apps_scoped_active() {
+                let _ = sync_game_cgroup_procs();
+            }
+            (
+                200,
+                json!({
+                    "ok": true,
+                    "code": 0,
+                    "area": prof.summary.area,
+                    "name": prof.summary.name,
+                    "node": current_active_node_endpoint(),
+                }),
+            )
+        }
+        Ok(resp) => (502, json!({"ok": false, "code": resp["code"], "msg": "切换节点失败", "rpc": resp})),
+        Err(e) => (502, json!({"ok": false, "code": -1, "msg": e})),
+    }
+}
+
+fn handle_scope_save(req_json: &Value) -> Value {
+    let mut cfg = load_account_config();
+    if let Some(apps_only) = req_json.get("scope_apps_only").and_then(Value::as_bool) {
+        cfg.scope_apps_only = apps_only;
+    }
+    if let Some(arr) = req_json.get("target_apps").and_then(Value::as_array) {
+        let raw: Vec<String> = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+        cfg.target_apps = normalize_target_apps(&raw);
+    }
+    save_account_config(&cfg);
+
+    let scoped_procs = if has_active_tun() {
+        let count = if cfg.scope_apps_only {
+            set_apps_scoped_mode(true, &cfg.target_apps)
+        } else {
+            set_apps_scoped_mode(false, &[])
+        };
+        install_mangle_guard();
+        count
+    } else {
+        if !cfg.scope_apps_only {
+            let _ = set_apps_scoped_mode(false, &[]);
+        }
+        0
+    };
+
+    json!({
+        "ok": true,
+        "scope_apps_only": cfg.scope_apps_only,
+        "target_apps": cfg.target_apps,
+        "scoped_procs": scoped_procs,
+        "active_scope_mode": active_scope_mode(),
+    })
 }
 
 fn handle_release_cgroup(req_json: &Value) -> Value {
@@ -237,7 +376,7 @@ fn handle_release_cgroup(req_json: &Value) -> Value {
         unregister_scoped_root_pid(pid);
     }
     let remaining = count_game_cgroup_procs(exclude_pid);
-    if is_scoped_mode() && remaining == 0 {
+    if is_cli_scoped_active() && !is_apps_scoped_active() && remaining == 0 {
         let pause_res = pause_account_time();
         json!({ "ok": true, "paused": true, "remaining": 0, "pause": pause_res })
     } else {
@@ -397,6 +536,7 @@ fn read_http_request(stream: &TcpStream) -> HttpReadResult {
 }
 
 fn handle_client(stream: TcpStream) {
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
@@ -417,8 +557,18 @@ fn handle_client(stream: TcpStream) {
             let include_acct = parse_query_param(&query, "include_account") == Some("1");
             send_json(stream, 200, &build_daemon_snapshot(known_rev, include_acct));
         }
+        ("GET", "/api/apps/running") => {
+            send_json(stream, 200, &json!({"ok": true, "apps": list_running_user_apps()}));
+        }
+        ("POST", "/api/scope/save") => {
+            send_json(stream, 200, &handle_scope_save(&req_json));
+        }
         ("POST", "/api/acc/start") => {
             let (code, val) = handle_acc_start(&req_json);
+            send_json(stream, code, &val);
+        }
+        ("POST", "/api/acc/switch-node") => {
+            let (code, val) = handle_switch_node();
             send_json(stream, code, &val);
         }
         ("POST", "/api/acc/release-cgroup") => {
@@ -491,6 +641,15 @@ pub fn run_daemon() {
         });
     }
 
+    if has_active_tun() {
+        ensure_tun_mtu();
+        let cfg = load_account_config();
+        if cfg.scope_apps_only && !cfg.target_apps.is_empty() {
+            let _ = set_apps_scoped_mode(true, &cfg.target_apps);
+            install_mangle_guard();
+        }
+    }
+
     let wake_addr = bind_addr.clone();
     thread::spawn(move || {
         let mut tick = 0u32;
@@ -500,9 +659,14 @@ pub fn run_daemon() {
                 let _ = TcpStream::connect(&wake_addr);
                 break;
             }
+            if tick.is_multiple_of(5) && is_apps_scoped_active() && has_active_tun() {
+                let _ = sync_game_cgroup_procs();
+            }
             if tick.is_multiple_of(10) {
-                let _ = scan_profiles();
-                if is_scoped_mode() {
+                if has_active_tun() || tick.is_multiple_of(50) {
+                    let _ = scan_profiles();
+                }
+                if is_cli_scoped_active() && !is_apps_scoped_active() {
                     if count_game_cgroup_procs(None) == 0 {
                         empty_scoped_ticks = empty_scoped_ticks.saturating_add(1);
                         if empty_scoped_ticks >= 2 {

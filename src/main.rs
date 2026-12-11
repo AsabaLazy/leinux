@@ -1,3 +1,4 @@
+mod apps;
 mod daemon;
 mod gui;
 mod login;
@@ -60,6 +61,7 @@ pub fn http_request(method: &str, path: &str, body: Option<&Value>, timeout_ms: 
         .map_err(|e| format!("Invalid address: {e}"))?;
     let timeout = Duration::from_millis(timeout_ms);
     let mut stream = TcpStream::connect_timeout(&addr, timeout).map_err(|e| e.to_string())?;
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
 
@@ -110,7 +112,8 @@ Leinux — 雷神加速器 Linux 原生 GTK4 客户端与命令行工具
   (无参数)             自动拉起后台服务并打开原生 GTK4 控制面板窗口
   [-a 区服] <命令...>  按进程树专享加速运行程序，退出自动暂停时长 (Steam 填: lgd %command%)
   --login              弹出官方登录小窗口，登录成功后自动完成设备绑定与凭证保存
-  --start [AREA]       免开界面恢复时长并启动全局加速 (不传参数则使用上次选择的区服)
+  --start [AREA]       免开界面恢复时长并启动加速 (不传参数则使用上次选择的区服)
+  --switch-node        在当前加速区服内轮换到下一个最优节点 (用于避开波动节点)
   --list               按七大洲分类列出云端动态同步的全部可用区服及节点数
   --pause              仅断开加速隧道并暂停官网账号时长 (保持后台服务运行)
   --stop               暂停官网账号时长并停止后台服务
@@ -172,7 +175,25 @@ fn cmd_start(area: &str) -> Result<(), String> {
     }
     let resolved = res["area"].as_str().unwrap_or(&area);
     let name = res["name"].as_str().unwrap_or(resolved);
-    println!("已恢复时长并启动加速: {name} ({resolved})");
+    let node = res["node"].as_str().unwrap_or("");
+    if node.is_empty() {
+        println!("已恢复时长并启动加速: {name} ({resolved})");
+    } else {
+        println!("已恢复时长并启动加速: {name} ({resolved}) · 节点 {node}");
+    }
+    Ok(())
+}
+
+fn cmd_switch_node() -> Result<(), String> {
+    ensure_services();
+    let res = http_request("POST", "/api/acc/switch-node", Some(&json!({})), 15000)?;
+    if res["ok"].as_bool() != Some(true) {
+        return Err(res["msg"].as_str().unwrap_or("切换节点失败").to_string());
+    }
+    let name = res["name"].as_str().unwrap_or("");
+    let area = res["area"].as_str().unwrap_or("");
+    let node = res["node"].as_str().unwrap_or("已切换");
+    println!("已切换加速节点: {name} ({area}) -> {node}");
     Ok(())
 }
 
@@ -216,8 +237,15 @@ fn cmd_status() -> Result<(), String> {
             .find(|p| p.area == snap.active_area)
             .map_or(snap.active_area.as_str(), |p| p.name.as_str());
         let delay = if snap.net_delay > 0 { format!("{} ms", snap.net_delay) } else { "- ms".to_string() };
-        let mode = if snap.scoped_procs > 0 { "进程专享" } else { "加速中" };
+        let mode = match snap.active_scope_mode.as_str() {
+            "apps" => format!("指定程序 ({} 进程)", snap.scoped_procs),
+            "cli" => "进程专享".to_string(),
+            _ if snap.scoped_procs > 0 => "进程专享".to_string(),
+            _ => "加速中".to_string(),
+        };
         (format!("{name} · {mode} ({})", snap.tun_interface), delay)
+    } else if snap.scope_apps_only {
+        (format!("待加速 (指定程序: {} 个)", snap.target_apps.len()), "- ms".to_string())
     } else {
         ("待加速".to_string(), "- ms".to_string())
     };
@@ -231,7 +259,11 @@ fn cmd_status() -> Result<(), String> {
     };
 
     println!("服务状态: 运行中 (http://{host}:{port})");
-    println!("加速状态: {acc_str} | 节点延迟: {delay_str}");
+    if snap.is_accelerating && !snap.active_node.is_empty() {
+        println!("加速状态: {acc_str} | 节点延迟: {delay_str} | 当前节点: {}", snap.active_node);
+    } else {
+        println!("加速状态: {acc_str} | 节点延迟: {delay_str}");
+    }
     println!("账号时长: {acct_line}");
     Ok(())
 }
@@ -344,6 +376,7 @@ fn run() -> Result<(), String> {
         Some("--daemon") => daemon::run_daemon(),
         Some("--login") => cmd_login()?,
         Some("--start") => cmd_start(args.get(1).map_or("", String::as_str))?,
+        Some("--switch-node") => cmd_switch_node()?,
         Some("--list" | "--regions") => cmd_list()?,
         Some("--pause") => cmd_pause()?,
         Some("--stop") => cmd_stop()?,

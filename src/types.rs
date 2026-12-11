@@ -101,6 +101,10 @@ pub struct AccountConfig {
     pub custom_dns: String,
     #[serde(default)]
     pub last_area: String,
+    #[serde(default)]
+    pub scope_apps_only: bool,
+    #[serde(default)]
+    pub target_apps: Vec<String>,
 }
 
 impl Default for AccountConfig {
@@ -114,8 +118,33 @@ impl Default for AccountConfig {
             auto_pause_on_stop: true,
             custom_dns: String::new(),
             last_area: String::new(),
+            scope_apps_only: false,
+            target_apps: Vec::new(),
         }
     }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunningAppInfo {
+    pub exec_name: String,
+    pub pid_count: usize,
+    pub in_cgroup: bool,
+}
+
+pub fn normalize_target_apps(apps: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for raw in apps {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.len() > 256 {
+            continue;
+        }
+        let key = trimmed.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -170,7 +199,15 @@ pub struct DaemonSnapshot {
     pub is_accelerating: bool,
     #[serde(default)]
     pub scoped_procs: usize,
+    #[serde(default)]
+    pub scope_apps_only: bool,
+    #[serde(default)]
+    pub target_apps: Vec<String>,
+    #[serde(default)]
+    pub active_scope_mode: String,
     pub active_area: String,
+    #[serde(default)]
+    pub active_node: String,
     #[serde(default)]
     pub last_area: String,
     pub net_delay: i64,

@@ -16,7 +16,7 @@ Beyond one-click global acceleration, Leinux integrates directly with Steam Laun
 ## ✨ Features
 
 - 🪶 **Lightweight native experience** — rendered natively with GTK4 and libadwaita 1.7. No Electron. No WebView shell. `0.0%` idle background CPU usage.
-- 🎮 **Per-process Steam integration** — add `lgd %command%` to Steam Launch Options to route only the target game (including Proton and Wine child processes) via kernel `cgroup v2`, with zero anti-cheat injection risk.
+- 🎮 **Per-app & Steam process isolation** — select specific applications directly in the GUI (from running processes, installed `.desktop` apps, or custom executable names) or add `lgd %command%` to Steam Launch Options to route only target process trees (including Proton/Wine child processes) via kernel `cgroup v2`, with zero anti-cheat injection risk.
 - ⏱️ **Automatic time management** — resumes official Leigod account hours on game launch and automatically tears down the tunnel and pauses hours on game exit or system shutdown (`SIGTERM`).
 - 🌐 **Dual-engine popup login** — one-click login popup compatible with both Chromium-based and Firefox-based browsers (including Flatpak editions), performing bare-metal device binding and automatic token renewal without the mobile app.
 - 🌍 **Global region discovery & TCP probing** — dynamically syncs all available regions across seven continents from the Leigod cloud and concurrently probes nodes (`250 ms` TCP handshake, filtering TProxy false positives) for lowest first-hop latency.

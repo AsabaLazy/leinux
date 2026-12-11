@@ -9,10 +9,13 @@ use crate::types::{
     MOBILE_REQ_CHANNEL, WEBAPI_BASE, WEB_APP_ID, WEB_REQ_CHANNEL,
 };
 use serde_json::{json, Map, Value};
+use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -20,12 +23,60 @@ fn account_file() -> PathBuf {
     state_dir().join("account.json")
 }
 
+struct AccountCache {
+    path: PathBuf,
+    sig: (u64, u64),
+    cfg: AccountConfig,
+}
+
+fn account_cache() -> &'static Mutex<Option<AccountCache>> {
+    static CACHE: OnceLock<Mutex<Option<AccountCache>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn core_ws_pool() -> &'static Mutex<Option<WsClient>> {
+    static WS: OnceLock<Mutex<Option<WsClient>>> = OnceLock::new();
+    WS.get_or_init(|| Mutex::new(None))
+}
+
+fn file_sig(path: &PathBuf) -> (u64, u64) {
+    fs::metadata(path)
+        .map(|m| (m.mtime_nsec() as u64, m.len()))
+        .unwrap_or((0, 0))
+}
+
 pub fn load_account_config() -> AccountConfig {
-    read_json_or_default(&account_file())
+    let path = account_file();
+    let sig = file_sig(&path);
+    if let Ok(guard) = account_cache().lock() {
+        if let Some(cached) = guard.as_ref() {
+            if cached.path == path && cached.sig == sig {
+                return cached.cfg.clone();
+            }
+        }
+    }
+    let cfg: AccountConfig = read_json_or_default(&path);
+    if let Ok(mut guard) = account_cache().lock() {
+        *guard = Some(AccountCache {
+            path,
+            sig,
+            cfg: cfg.clone(),
+        });
+    }
+    cfg
 }
 
 pub fn save_account_config(cfg: &AccountConfig) {
-    write_json_atomic(&account_file(), cfg, true, Some(0o600));
+    let path = account_file();
+    write_json_atomic(&path, cfg, true, Some(0o600));
+    let sig = file_sig(&path);
+    if let Ok(mut guard) = account_cache().lock() {
+        *guard = Some(AccountCache {
+            path,
+            sig,
+            cfg: cfg.clone(),
+        });
+    }
 }
 
 pub fn is_valid_ptoken(tok: &str) -> bool {
@@ -92,8 +143,9 @@ pub fn curl_json(
 
 fn write_ws_frame(sock: &mut TcpStream, opcode: u8, payload: &[u8]) -> Result<(), String> {
     let mask_key: [u8; 4] = [0x37, 0xfa, 0x21, 0x3d];
-    let mut frame = vec![0x80 | (opcode & 0x0f)];
     let len = payload.len();
+    let mut frame = Vec::with_capacity(len + 14);
+    frame.push(0x80 | (opcode & 0x0f));
     if len < 126 {
         frame.push(0x80 | (len as u8));
     } else if len < 65536 {
@@ -105,7 +157,7 @@ fn write_ws_frame(sock: &mut TcpStream, opcode: u8, payload: &[u8]) -> Result<()
     }
     frame.extend_from_slice(&mask_key);
     for (i, &b) in payload.iter().enumerate() {
-        frame.push(b ^ mask_key[i % 4]);
+        frame.push(b ^ mask_key[i & 3]);
     }
     sock.write_all(&frame).map_err(|e| e.to_string())
 }
@@ -159,7 +211,8 @@ impl WsClient {
     }
 
     pub fn call(&mut self, payload: &Value) -> Result<Value, String> {
-        write_ws_frame(&mut self.sock, 0x1, &payload.to_string().into_bytes())?;
+        let bytes = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
+        write_ws_frame(&mut self.sock, 0x1, &bytes)?;
         let expected_id = payload.get("id");
         let mut msg_buf: Vec<u8> = Vec::new();
         let mut in_frag = false;
@@ -242,6 +295,19 @@ pub fn core_rpc(cmd: &str, data: Value, timeout_ms: u64) -> Result<Value, String
         "err": "",
         "data": data,
     });
+    if let Ok(mut guard) = core_ws_pool().lock() {
+        if let Some(client) = guard.as_mut() {
+            client.set_timeout(timeout_ms);
+            if let Ok(resp) = client.call(&req) {
+                return Ok(resp);
+            }
+            *guard = None;
+        }
+        let mut fresh = WsClient::connect("127.0.0.1", 5588, "/ws", timeout_ms)?;
+        let resp = fresh.call(&req)?;
+        *guard = Some(fresh);
+        return Ok(resp);
+    }
     ws_rpc_call("127.0.0.1", 5588, "/ws", &req, timeout_ms)
 }
 
@@ -708,6 +774,7 @@ pub fn pause_account_time() -> Value {
     }
     set_stop_enforced(true);
     set_scoped_mode(false);
+    crate::profiles::clear_active_node_state();
     if has_active_tun() {
         run_cleanup_net();
     }

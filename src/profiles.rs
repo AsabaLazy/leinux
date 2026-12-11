@@ -682,34 +682,146 @@ pub fn refresh_cloud_profiles(rounds: usize) -> Result<usize, String> {
     Ok(count)
 }
 
-fn probe_node_uri(uri: &str, timeout: Duration) -> Option<f64> {
-    let hp = uri.rsplit('@').next()?.trim();
-    let addr = hp.to_socket_addrs().ok()?.next()?;
-    let t0 = Instant::now();
-    TcpStream::connect_timeout(&addr, timeout).ok()?;
-    Some(t0.elapsed().as_secs_f64() * 1000.0)
+const PROBE_ROUNDS: usize = 3;
+const PROBE_FIRST_TIMEOUT_MS: u64 = 220;
+const PROBE_NEXT_TIMEOUT_MS: u64 = 180;
+const PROBE_GAP_MS: u64 = 10;
+const TPROXY_MIN_RTT_MS: f64 = 4.0;
+const TPROXY_MEDIAN_RTT_MS: f64 = 5.0;
+const LOSS_PENALTY_MS: f64 = 150.0;
+
+#[derive(Clone, Debug)]
+struct NodeProbeStats {
+    min_rtt: f64,
+    median_rtt: f64,
+    jitter: f64,
+    loss_count: usize,
 }
 
-fn probe_and_rank_nodes(all_nodes: Vec<Value>, candidate_uris: &BTreeSet<String>) -> Option<Vec<Value>> {
-    let timeout = Duration::from_millis(250);
-    let uris_vec: Vec<&str> = candidate_uris.iter().map(String::as_str).collect();
-    let mut rtt_map = HashMap::new();
+impl NodeProbeStats {
+    fn from_samples(mut samples: Vec<f64>, total_rounds: usize) -> Option<Self> {
+        if samples.is_empty() {
+            return None;
+        }
+        samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let min_rtt = samples[0];
+        let max_rtt = samples[samples.len() - 1];
+        let median_rtt = if samples.len() % 2 == 1 {
+            samples[samples.len() / 2]
+        } else {
+            let mid = samples.len() / 2;
+            (samples[mid - 1] + samples[mid]) * 0.5
+        };
+        let loss_count = total_rounds.saturating_sub(samples.len());
+        Some(Self {
+            min_rtt,
+            median_rtt,
+            jitter: (max_rtt - min_rtt).max(0.0),
+            loss_count,
+        })
+    }
 
-    thread::scope(|s| {
-        let handles: Vec<_> = uris_vec
-            .into_iter()
-            .map(|u| s.spawn(move || (u, probe_node_uri(u, timeout))))
-            .collect();
-        for h in handles {
-            if let Ok((u, Some(rtt))) = h.join() {
-                rtt_map.insert(u.to_string(), rtt);
+    fn is_likely_tproxy(&self) -> bool {
+        self.min_rtt < TPROXY_MIN_RTT_MS || self.median_rtt < TPROXY_MEDIAN_RTT_MS
+    }
+
+    fn score(&self) -> f64 {
+        self.median_rtt + self.jitter * 0.5 + (self.loss_count as f64) * LOSS_PENALTY_MS
+    }
+}
+
+struct NodeSelectionState {
+    current_uri: String,
+    excluded_by_area: HashMap<String, Vec<String>>,
+}
+
+fn node_selection() -> &'static Mutex<NodeSelectionState> {
+    static SEL: OnceLock<Mutex<NodeSelectionState>> = OnceLock::new();
+    SEL.get_or_init(|| {
+        Mutex::new(NodeSelectionState {
+            current_uri: String::new(),
+            excluded_by_area: HashMap::new(),
+        })
+    })
+}
+
+pub fn node_uri_endpoint(uri: &str) -> String {
+    uri.rsplit('@').next().unwrap_or(uri).trim().to_string()
+}
+
+pub fn current_active_node_endpoint() -> String {
+    node_selection()
+        .lock()
+        .ok()
+        .map(|g| {
+            if g.current_uri.is_empty() {
+                String::new()
+            } else {
+                node_uri_endpoint(&g.current_uri)
+            }
+        })
+        .unwrap_or_default()
+}
+
+pub fn clear_active_node_state() {
+    if let Ok(mut g) = node_selection().lock() {
+        g.current_uri.clear();
+        g.excluded_by_area.clear();
+    }
+}
+
+pub fn mark_current_node_excluded(area: &str) {
+    let area_low = area.trim().to_lowercase();
+    if area_low.is_empty() {
+        return;
+    }
+    if let Ok(mut g) = node_selection().lock() {
+        let cur = g.current_uri.clone();
+        if !cur.is_empty() {
+            let list = g.excluded_by_area.entry(area_low).or_default();
+            if !list.iter().any(|u| u == &cur) {
+                list.push(cur);
             }
         }
-    });
+    }
+}
 
+fn probe_node_uri_stats(
+    uri: &str,
+    rounds: usize,
+    first_timeout: Duration,
+    next_timeout: Duration,
+) -> Option<NodeProbeStats> {
+    let hp = uri.rsplit('@').next()?.trim();
+    let addr = hp
+        .parse::<std::net::SocketAddr>()
+        .ok()
+        .or_else(|| hp.to_socket_addrs().ok()?.next())?;
+    let mut samples = Vec::with_capacity(rounds);
+    for r in 0..rounds {
+        let timeout = if r == 0 { first_timeout } else { next_timeout };
+        let t0 = Instant::now();
+        if TcpStream::connect_timeout(&addr, timeout).is_ok() {
+            samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+        } else if r == 0 {
+            // Fail fast on unreachable/blackholed nodes so one dead node doesn't stall startup
+            return None;
+        }
+        if r + 1 < rounds {
+            thread::sleep(Duration::from_millis(PROBE_GAP_MS));
+        }
+    }
+    NodeProbeStats::from_samples(samples, rounds)
+}
+
+fn rank_nodes_from_stats(
+    all_nodes: Vec<Value>,
+    stats_map: &HashMap<String, NodeProbeStats>,
+    excluded: &[String],
+) -> Option<Vec<Value>> {
     let live_nodes: Vec<Value> = all_nodes
         .into_iter()
-        .filter(|n| n["node"].as_str().is_some_and(|u| rtt_map.contains_key(u)))
+        .filter(|n| n["node"].as_str().is_some_and(|u| stats_map.contains_key(u)))
         .collect();
     if live_nodes.is_empty() {
         return None;
@@ -717,22 +829,65 @@ fn probe_and_rank_nodes(all_nodes: Vec<Value>, candidate_uris: &BTreeSet<String>
 
     let non_tproxy: Vec<Value> = live_nodes
         .iter()
-        .filter(|n| n["node"].as_str().and_then(|u| rtt_map.get(u)).copied().unwrap_or(0.0) >= 1.5)
+        .filter(|n| {
+            n["node"]
+                .as_str()
+                .and_then(|u| stats_map.get(u))
+                .is_some_and(|s| !s.is_likely_tproxy())
+        })
         .cloned()
         .collect();
     let mut ranked = if non_tproxy.is_empty() { live_nodes } else { non_tproxy };
 
+    let all_excluded = !excluded.is_empty()
+        && ranked
+            .iter()
+            .all(|n| n["node"].as_str().is_some_and(|u| excluded.iter().any(|e| e == u)));
+
     ranked.sort_by(|a, b| {
-        let ra = a["node"].as_str().and_then(|u| rtt_map.get(u)).copied().unwrap_or(999.0);
-        let rb = b["node"].as_str().and_then(|u| rtt_map.get(u)).copied().unwrap_or(999.0);
-        ra.partial_cmp(&rb).unwrap_or(std::cmp::Ordering::Equal)
+        let ua = a["node"].as_str().unwrap_or("");
+        let ub = b["node"].as_str().unwrap_or("");
+        let ex_a = !all_excluded && excluded.iter().any(|e| e == ua);
+        let ex_b = !all_excluded && excluded.iter().any(|e| e == ub);
+        let sa = stats_map.get(ua).map_or(9999.0, NodeProbeStats::score);
+        let sb = stats_map.get(ub).map_or(9999.0, NodeProbeStats::score);
+        ex_a.cmp(&ex_b)
+            .then_with(|| sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal))
     });
+
     for n in &mut ranked {
-        if let Some(&rtt) = n["node"].as_str().and_then(|u| rtt_map.get(u)) {
-            n["ping"] = json!((rtt.round() as i64).max(1));
+        if let Some(st) = n["node"].as_str().and_then(|u| stats_map.get(u)) {
+            n["ping"] = json!((st.median_rtt.round() as i64).max(1));
         }
     }
     Some(ranked)
+}
+
+fn probe_and_rank_nodes(
+    all_nodes: Vec<Value>,
+    candidate_uris: &BTreeSet<String>,
+    excluded: &[String],
+) -> Option<Vec<Value>> {
+    let first_timeout = Duration::from_millis(PROBE_FIRST_TIMEOUT_MS);
+    let next_timeout = Duration::from_millis(PROBE_NEXT_TIMEOUT_MS);
+    let uris_vec: Vec<&str> = candidate_uris.iter().map(String::as_str).collect();
+    let mut stats_map = HashMap::new();
+
+    thread::scope(|s| {
+        let handles: Vec<_> = uris_vec
+            .into_iter()
+            .map(|u| {
+                s.spawn(move || (u, probe_node_uri_stats(u, PROBE_ROUNDS, first_timeout, next_timeout)))
+            })
+            .collect();
+        for h in handles {
+            if let Ok((u, Some(stats))) = h.join() {
+                stats_map.insert(u.to_string(), stats);
+            }
+        }
+    });
+
+    rank_nodes_from_stats(all_nodes, &stats_map, excluded)
 }
 
 pub fn prepare_live_conf(
@@ -782,11 +937,26 @@ pub fn prepare_live_conf(
         }
     }
 
+    let excluded = node_selection()
+        .lock()
+        .ok()
+        .and_then(|g| g.excluded_by_area.get(&area).cloned())
+        .unwrap_or_default();
+
+    let mut chosen_uri = srv
+        .get("tcp")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+
     if let Some(ranked) = (!candidate_uris.is_empty())
-        .then(|| probe_and_rank_nodes(all_nodes, &candidate_uris))
+        .then(|| probe_and_rank_nodes(all_nodes, &candidate_uris, &excluded))
         .flatten()
     {
         if let Some(first_uri) = ranked.first().and_then(|n| n["node"].as_str()) {
+            chosen_uri = first_uri.to_string();
             srv.insert("tcp".to_string(), json!([first_uri]));
         }
         let live_uris: Vec<String> = ranked
@@ -796,8 +966,72 @@ pub fn prepare_live_conf(
         if !area.is_empty() && !live_uris.is_empty() {
             srv.insert("geo".to_string(), minimal_region_geo(&area, &live_uris));
         }
+        // If all non-tproxy nodes were previously excluded and we wrapped around, reset exclusion list
+        if !excluded.is_empty() && excluded.iter().any(|e| e == &chosen_uri) {
+            if let Ok(mut g) = node_selection().lock() {
+                g.excluded_by_area.remove(&area);
+            }
+        }
         srv.insert("allNode".to_string(), Value::Array(ranked));
     }
 
+    if !chosen_uri.is_empty() {
+        if let Ok(mut g) = node_selection().lock() {
+            g.current_uri = chosen_uri;
+        }
+    }
+
     conf_obj
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_tproxy_filter_and_quality_ranking() {
+        let nodes = vec![
+            json!({"node": "s5://u:p@162.128.87.215:5438", "ping": 25}),
+            json!({"node": "s5://u:p@117.50.29.210:5438", "ping": 25}),
+            json!({"node": "s5://u:p@117.50.29.143:5438", "ping": 25}),
+        ];
+        let mut stats = HashMap::new();
+        // Simulated soft-router TProxy false positive (1.4ms median, 3.0ms spike)
+        stats.insert(
+            "s5://u:p@162.128.87.215:5438".to_string(),
+            NodeProbeStats::from_samples(vec![3.0, 1.4, 1.4], 3).unwrap(),
+        );
+        // Node with 1 dropped probe out of 3
+        stats.insert(
+            "s5://u:p@117.50.29.210:5438".to_string(),
+            NodeProbeStats::from_samples(vec![28.0, 29.0], 3).unwrap(),
+        );
+        // Stable node with 0 loss and low jitter
+        stats.insert(
+            "s5://u:p@117.50.29.143:5438".to_string(),
+            NodeProbeStats::from_samples(vec![34.0, 35.0, 34.5], 3).unwrap(),
+        );
+
+        let ranked = rank_nodes_from_stats(nodes.clone(), &stats, &[]).expect("ranked");
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0]["node"].as_str(), Some("s5://u:p@117.50.29.143:5438"));
+        assert_eq!(ranked[1]["node"].as_str(), Some("s5://u:p@117.50.29.210:5438"));
+
+        // Excluding the #1 node rotates to #2
+        let rotated = rank_nodes_from_stats(
+            nodes,
+            &stats,
+            &["s5://u:p@117.50.29.143:5438".to_string()],
+        )
+        .expect("rotated");
+        assert_eq!(rotated[0]["node"].as_str(), Some("s5://u:p@117.50.29.210:5438"));
+    }
+
+    #[test]
+    fn test_node_uri_endpoint_redacts_creds() {
+        assert_eq!(
+            node_uri_endpoint("s5://USER123:PASS456@113.31.99.166:5438"),
+            "113.31.99.166:5438"
+        );
+    }
 }
