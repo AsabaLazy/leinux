@@ -44,9 +44,9 @@ jobs:
       - name: Shell script syntax check
         run: |
           sh -n install.sh \
-            opt/leigod/leigod_cleanup_net.sh \
-            opt/leigod/steamdeck_acc_monitor.sh \
-            opt/leigod/fake_ps
+            assets/leigod/leigod_cleanup_net.sh \
+            assets/leigod/steamdeck_acc_monitor.sh \
+            assets/leigod/fake_ps
 
       - name: Clippy lint check
         run: cargo clippy --all-targets -- -D warnings

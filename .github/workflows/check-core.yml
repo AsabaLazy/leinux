@@ -6,7 +6,7 @@ on:
       - main
     paths:
       - "install.sh"
-      - "opt/leigod/config/acc_version.ini"
+      - "assets/leigod/config/acc_version.ini"
       - ".github/workflows/check-core.yml"
   schedule:
     # 每周一 09:00 (UTC+8) 自动对比雷神官方上游内核与 IP 库哈希
@@ -27,7 +27,7 @@ jobs:
         id: probe
         run: |
           set -euo pipefail
-          pinned_ver=$(sed -n 's/^version=//p' opt/leigod/config/acc_version.ini | tr -d '[:space:]')
+          pinned_ver=$(sed -n 's/^version=//p' assets/leigod/config/acc_version.ini | tr -d '[:space:]')
           pinned_bin=$(sed -n 's/^BIN_SHA256="\([0-9a-f]*\)"/\1/p' install.sh)
           pinned_xdb=$(sed -n 's/^XDB_SHA256="\([0-9a-f]*\)"/\1/p' install.sh)
 
@@ -50,7 +50,7 @@ jobs:
             exit 0
           fi
 
-          sed -i "s/^version=.*/version=${new_ver}/" opt/leigod/config/acc_version.ini
+          sed -i "s/^version=.*/version=${new_ver}/" assets/leigod/config/acc_version.ini
           sed -i "s/^BIN_SHA256=.*/BIN_SHA256=\"${live_bin}\"/" install.sh
           sed -i "s/^XDB_SHA256=.*/XDB_SHA256=\"${live_xdb}\"/" install.sh
 
@@ -82,7 +82,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git checkout -B "$branch"
-          git add install.sh opt/leigod/config/acc_version.ini
+          git add install.sh assets/leigod/config/acc_version.ini
           git commit -m "chore(core): update Leigod core to ${NEW_VER}"
           git push --force origin "$branch"
 

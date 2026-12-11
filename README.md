@@ -1,4 +1,4 @@
-# [![](share/banner.svg)](https://github.com/AsabaLazy/leinux)
+# [![](assets/desktop/banner.svg)](https://github.com/AsabaLazy/leinux)
 
 [![CI](https://github.com/AsabaLazy/leinux/actions/workflows/ci.yml/badge.svg)](https://github.com/AsabaLazy/leinux/actions/workflows/ci.yml)
 [![Core Check](https://github.com/AsabaLazy/leinux/actions/workflows/check-core.yml/badge.svg)](https://github.com/AsabaLazy/leinux/actions/workflows/check-core.yml)

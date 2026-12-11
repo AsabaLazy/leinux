@@ -1,0 +1,87 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (defaults to v<Cargo.toml version>)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+    env:
+      CARGO_TERM_COLOR: always
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install toolchain and GitHub CLI
+        run: |
+          pacman -Syu --noconfirm --needed git github-cli gtk4 libadwaita rust pkgconf
+
+      - name: Cache Cargo registry and target
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: arch-cargo-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            arch-cargo-
+
+      - name: Verify lint, tests, and release build
+        run: |
+          sh -n install.sh assets/leigod/leigod_cleanup_net.sh assets/leigod/steamdeck_acc_monitor.sh assets/leigod/fake_ps
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+          cargo build --release
+
+      - name: Package release archive and publish GitHub Release
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [ -n "${INPUT_TAG}" ]; then
+            TAG="${INPUT_TAG}"
+          else
+            ver=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)
+            TAG="v${ver}"
+          fi
+
+          PKG="leinux-${TAG}-x86_64"
+          mkdir -p "dist/${PKG}"
+          install -Dm755 target/release/leinux "dist/${PKG}/leinux"
+          cp -a assets install.sh LICENSE THIRD_PARTY_NOTICES.md "dist/${PKG}/"
+
+          (
+            cd dist
+            tar -czf "${PKG}.tar.gz" "${PKG}"
+            sha256sum "${PKG}.tar.gz" > SHA256SUMS
+          )
+
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "dist/${PKG}.tar.gz" dist/SHA256SUMS --repo "${GITHUB_REPOSITORY}" --clobber
+          else
+            gh release create "${TAG}" "dist/${PKG}.tar.gz" dist/SHA256SUMS \
+              --repo "${GITHUB_REPOSITORY}" \
+              --target "${GITHUB_SHA}" \
+              --title "${TAG}" \
+              --generate-notes
+          fi
