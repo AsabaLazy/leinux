@@ -1,6 +1,6 @@
 use crate::http_request;
 use crate::login::{has_login_browser, run_browser_login_popup};
-use crate::types::{AccountSnapshot, DaemonSnapshot, ProfileSummary};
+use crate::types::{AccountSnapshot, DaemonSnapshot, ProfileSummary, CONTINENT_ORDER};
 use adw::prelude::*;
 use gtk4 as gtk;
 use gtk4::{gio, glib};
@@ -75,6 +75,7 @@ struct GuiState {
     profiles: Vec<ProfileSummary>,
     account: AccountSnapshot,
     selected_area: String,
+    region_search: String,
     busy: Option<(BusyOp, String)>,
     started_at: Option<Instant>,
     last_sample: Option<(u64, u64, Instant)>,
@@ -121,12 +122,16 @@ struct Ui {
     cmd_tx: mpsc::Sender<WorkerTask>,
     evt_tx: mpsc::Sender<WorkerEvent>,
     win: adw::ApplicationWindow,
+    nav_view: adw::NavigationView,
     window_title: adw::WindowTitle,
     status_icon: gtk::Image,
     status_title: gtk::Label,
     status_sub: gtk::Label,
     main_btn: SpinButton,
-    region_row: adw::ComboRow,
+    region_row: adw::ActionRow,
+    region_val: gtk::Label,
+    region_search: gtk::SearchEntry,
+    region_list_box: gtk::Box,
     delay_val: gtk::Label,
     loss_val: gtk::Label,
     node_row: adw::ActionRow,
@@ -310,7 +315,11 @@ fn build_ui(
         hero.append(w);
     }
 
-    let region_row = adw::ComboRow::builder().title("加速区服").build();
+    let region_row = adw::ActionRow::builder().title("加速区服").activatable(true).build();
+    let region_val = gtk::Label::new(Some("未选择"));
+    region_val.add_css_class("dim-label");
+    region_row.add_suffix(&region_val);
+    region_row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
     let region_group = adw::PreferencesGroup::new();
     region_group.add(&region_row);
 
@@ -341,8 +350,36 @@ fn build_ui(
     let view = adw::ToolbarView::new();
     view.add_top_bar(&header);
     view.set_content(Some(&scroller));
+    let main_page = adw::NavigationPage::builder().title("Leinux").tag("main").child(&view).build();
+
+    let region_search = gtk::SearchEntry::builder().placeholder_text("搜索地区、大洲或缩写（如 jp、hk）…").hexpand(true).build();
+    let search_box = gtk::Box::builder().margin_top(6).margin_bottom(10).margin_start(24).margin_end(24).build();
+    search_box.append(&region_search);
+    let region_list_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(18)
+        .margin_top(8)
+        .margin_start(24)
+        .margin_end(24)
+        .margin_bottom(24)
+        .build();
+    let region_scroller = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vexpand(true)
+        .child(&adw::Clamp::builder().maximum_size(560).child(&region_list_box).build())
+        .build();
+    let region_view = adw::ToolbarView::new();
+    region_view.add_top_bar(&adw::HeaderBar::new());
+    region_view.add_top_bar(&adw::Clamp::builder().maximum_size(560).child(&search_box).build());
+    region_view.set_content(Some(&region_scroller));
+    let region_page = adw::NavigationPage::builder().title("选择加速区服").tag("regions").child(&region_view).build();
+
+    let nav_view = adw::NavigationView::new();
+    nav_view.add(&main_page);
+    nav_view.add(&region_page);
+
     let toasts = adw::ToastOverlay::new();
-    toasts.set_child(Some(&view));
+    toasts.set_child(Some(&nav_view));
     win.set_content(Some(&toasts));
 
     let (login_row, login_btn) = spin_row("网页一键登录", "弹出官方小窗口登录，自动提取凭证并绑定本机", "打开登录窗");
@@ -383,12 +420,16 @@ fn build_ui(
         cmd_tx,
         evt_tx,
         win,
+        nav_view,
         window_title,
         status_icon,
         status_title,
         status_sub,
         main_btn,
         region_row,
+        region_val,
+        region_search,
+        region_list_box,
         delay_val,
         loss_val,
         node_row,
@@ -516,7 +557,98 @@ impl Ui {
         }
     }
 
-    fn apply_snapshot(&self, mut snap: DaemonSnapshot) {
+    fn update_region_row(&self, st: &GuiState) {
+        if let Some(p) = st.profiles.iter().find(|p| p.area == st.selected_area) {
+            self.region_row.set_subtitle(&format!("{} · {} 个节点", p.continent, p.node_count));
+            self.region_val.set_text(&p.name);
+        } else {
+            self.region_row.set_subtitle("");
+            self.region_val.set_text("未选择");
+        }
+    }
+
+    fn rebuild_region_list(self: &Rc<Self>) {
+        while let Some(child) = self.region_list_box.first_child() {
+            self.region_list_box.remove(&child);
+        }
+        let (profiles, selected, query) = {
+            let st = self.state.borrow();
+            (st.profiles.clone(), st.selected_area.clone(), st.region_search.trim().to_ascii_lowercase())
+        };
+        let mut shown = 0usize;
+        for cont in CONTINENT_ORDER {
+            let items: Vec<&ProfileSummary> = profiles
+                .iter()
+                .filter(|p| {
+                    p.continent == cont
+                        && (query.is_empty()
+                            || p.name.to_ascii_lowercase().contains(&query)
+                            || p.area.to_ascii_lowercase().contains(&query)
+                            || p.continent.to_ascii_lowercase().contains(&query))
+                })
+                .collect();
+            if items.is_empty() {
+                continue;
+            }
+            let grp = adw::PreferencesGroup::builder().title(cont).build();
+            for p in items {
+                let row = adw::ActionRow::builder()
+                    .title(&p.name)
+                    .subtitle(format!("{} · {} 个节点", p.area.to_uppercase(), p.node_count))
+                    .activatable(true)
+                    .build();
+                if p.area == selected {
+                    let chk = gtk::Image::from_icon_name("object-select-symbolic");
+                    chk.add_css_class("accent");
+                    row.add_suffix(&chk);
+                }
+                let u = Rc::clone(self);
+                let (area, name) = (p.area.clone(), p.name.clone());
+                row.connect_activated(move |_| u.select_region(&area, &name));
+                grp.add(&row);
+                shown += 1;
+            }
+            self.region_list_box.append(&grp);
+        }
+        if shown == 0 {
+            self.region_list_box.append(
+                &adw::StatusPage::builder()
+                    .icon_name("system-search-symbolic")
+                    .title("未找到匹配区服")
+                    .description("可尝试搜索其他地区名称、大洲或区服缩写")
+                    .vexpand(true)
+                    .build(),
+            );
+        }
+    }
+
+    fn open_region_page(self: &Rc<Self>) {
+        self.suppress.set(true);
+        self.state.borrow_mut().region_search.clear();
+        self.region_search.set_text("");
+        self.suppress.set(false);
+        self.rebuild_region_list();
+        if self.nav_view.visible_page().and_then(|p| p.tag()).as_deref() != Some("regions") {
+            self.nav_view.push_by_tag("regions");
+        }
+    }
+
+    fn select_region(&self, area: &str, name: &str) {
+        let switch = {
+            let mut st = self.state.borrow_mut();
+            st.selected_area = area.to_string();
+            self.update_region_row(&st);
+            self.refresh_hero(&st);
+            st.snap.is_accelerating && st.snap.active_area != area
+        };
+        let _ = self.nav_view.pop();
+        self.send(WorkerTask::post("/api/account/save-token", json!({"last_area": area}), 3000).no_snap());
+        if switch {
+            self.start_area(area.to_string(), name);
+        }
+    }
+
+    fn apply_snapshot(self: &Rc<Self>, mut snap: DaemonSnapshot) {
         let mut st = self.state.borrow_mut();
         let profiles_updated = snap.profiles.is_some();
         if let Some(p) = snap.profiles.take() {
@@ -566,16 +698,7 @@ impl Ui {
         } else if !st.profiles.is_empty() && !st.profiles.iter().any(|p| p.area == st.selected_area) {
             st.selected_area = st.profiles[0].area.clone();
         }
-        if profiles_updated {
-            let labels: Vec<String> = st.profiles.iter().map(|p| format!("{} · {} ({} 节点)", p.continent, p.name, p.node_count)).collect();
-            let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-            self.region_row.set_model(Some(&gtk::StringList::new(&refs)));
-        }
-        if let Some(pos) = st.profiles.iter().position(|p| p.area == st.selected_area) {
-            if self.region_row.selected() != pos as u32 {
-                self.region_row.set_selected(pos as u32);
-            }
-        }
+        self.update_region_row(&st);
 
         st.snap = snap;
         let a = &st.account;
@@ -617,6 +740,10 @@ impl Ui {
         }
         self.refresh_spinners(&st);
         self.refresh_hero(&st);
+        drop(st);
+        if profiles_updated && self.nav_view.visible_page().and_then(|p| p.tag()).as_deref() == Some("regions") {
+            self.rebuild_region_list();
+        }
     }
 
     fn start_area(&self, area: String, name: &str) {
@@ -695,19 +822,13 @@ impl Ui {
         });
 
         let u = Rc::clone(self);
-        self.region_row.connect_selected_notify(move |row| {
+        self.region_row.connect_activated(move |_| u.open_region_page());
+
+        let u = Rc::clone(self);
+        self.region_search.connect_search_changed(move |entry| {
             if u.suppress.get() { return; }
-            let picked = {
-                let mut st = u.state.borrow_mut();
-                st.profiles.get(row.selected() as usize).cloned().map(|p| {
-                    st.selected_area = p.area.clone();
-                    (p.area.clone(), p.name, st.snap.is_accelerating && st.snap.active_area != p.area)
-                })
-            };
-            if let Some((area, name, switch)) = picked {
-                u.send(WorkerTask::post("/api/account/save-token", json!({"last_area": area}), 3000).no_snap());
-                if switch { u.start_area(area, &name); }
-            }
+            u.state.borrow_mut().region_search = entry.text().to_string();
+            u.rebuild_region_list();
         });
 
         self.on_click(&self.main_btn.btn, |u| {
@@ -715,7 +836,14 @@ impl Ui {
                 let st = u.state.borrow();
                 (st.snap.is_accelerating, st.profiles.iter().find(|p| p.area == st.selected_area).cloned())
             };
-            if is_acc { u.stop_acc(); } else if let Some(p) = picked { u.start_area(p.area, &p.name); } else { u.toast("请先选择加速区服"); }
+            if is_acc {
+                u.stop_acc();
+            } else if let Some(p) = picked {
+                u.start_area(p.area, &p.name);
+            } else {
+                u.open_region_page();
+                u.toast("请先选择加速区服");
+            }
         });
         self.on_click(&self.node_btn.btn, |u| {
             u.set_busy(BusyOp::SwitchingNode, "");
