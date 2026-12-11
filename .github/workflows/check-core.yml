@@ -33,8 +33,8 @@ jobs:
 
           tmp=$(mktemp -d)
           trap 'rm -rf "$tmp"' EXIT
-          curl -fsSL --retry 3 -o "$tmp/acc-gw.router.amd64" "http://119.3.40.126/acc-gw.router.amd64"
-          curl -fsSL --retry 3 -o "$tmp/ipdatacloud_country.xdb" "http://119.3.40.126/ipdatacloud_country.xdb"
+          curl -fsSL --retry 3 --retry-all-errors --retry-delay 2 --connect-timeout 15 --max-time 60 -o "$tmp/acc-gw.router.amd64" "http://119.3.40.126/acc-gw.router.amd64"
+          curl -fsSL --retry 3 --retry-all-errors --retry-delay 2 --connect-timeout 15 --max-time 60 -o "$tmp/ipdatacloud_country.xdb" "http://119.3.40.126/ipdatacloud_country.xdb"
 
           live_bin=$(sha256sum "$tmp/acc-gw.router.amd64" | awk '{print $1}')
           live_xdb=$(sha256sum "$tmp/ipdatacloud_country.xdb" | awk '{print $1}')

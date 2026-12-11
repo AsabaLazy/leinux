@@ -30,7 +30,7 @@ jobs:
           pacman -Syu --noconfirm --needed gtk4 libadwaita rust pkgconf
 
       - name: Cache Cargo registry and target
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry/index/
@@ -63,7 +63,7 @@ jobs:
 
       - name: Upload release binary artifact
         if: github.event_name == 'workflow_dispatch' && inputs.build_release
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: leinux-x86_64
           path: target/release/leinux
